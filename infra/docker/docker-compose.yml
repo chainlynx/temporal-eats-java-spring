@@ -1,0 +1,141 @@
+#
+# TemporalEats — local docker-compose.
+#
+# This runs everything for a fully-local demo:
+#   - Temporal dev server (in-memory SQLite — not for production)
+#   - Temporal Web UI
+#   - bootstrap container that creates namespaces and registers the Nexus endpoint
+#   - our 3 Spring Boot modules
+#   - the React web UI behind nginx
+#
+# To switch to Temporal Cloud, comment out the `temporal` and `temporal-ui`
+# services and set TEMPORAL_TARGET / TEMPORAL_NAMESPACE / TEMPORAL_MTLS_* in
+# a .env file next to this one. See README-CLOUD.md.
+#
+# Run:
+#   docker compose -f infra/docker/docker-compose.yml up --build
+#
+
+services:
+  # -------------------------------------------------------------------------
+  # Temporal dev server. Uses the CLI's built-in server — single-process,
+  # SQLite-backed, starts fast. Perfect for a demo.
+  # -------------------------------------------------------------------------
+  temporal:
+    #image: temporalio/server:1.26
+    image: temporalio/temporal:latest
+    container_name: temporal
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+      - --ui-port
+      - "8233"
+      - --log-level
+      - warn
+    ports:
+      - "7233:7233"   # gRPC for SDK clients
+      - "8233:8233"   # Temporal Web UI
+    healthcheck:
+      # The CLI is on PATH as `temporal` in this image.
+      test: [ "CMD", "temporal", "operator", "cluster", "health", "--address", "localhost:7233" ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # One-shot bootstrap: create the two namespaces and register the Nexus
+  # endpoint that points orders -> payments. Idempotent.
+  # -------------------------------------------------------------------------
+  bootstrap:
+    #image: temporalio/admin-tools:1.26
+    image: temporalio/temporal:latest
+    container_name: temporal-bootstrap
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        echo '>> Creating namespaces'
+        temporal operator namespace create --namespace orders   || true
+        temporal operator namespace create --namespace payments || true
+        echo '>> Registering Nexus endpoint payments-nexus'
+        temporal operator nexus endpoint create \
+          --name payments-nexus \
+          --target-namespace payments \
+          --target-task-queue payment-tq \
+          --description "Payments namespace via Nexus" \
+          || true
+        echo '>> Bootstrap complete'
+
+  # -------------------------------------------------------------------------
+  # The three Spring Boot modules. Each is built from the same Dockerfile
+  # with a different MODULE build arg so caching works across all three.
+  # -------------------------------------------------------------------------
+  order-api:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.java
+      args:
+        MODULE: order-api
+    container_name: order-api
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_TARGET: temporal:7233
+      TEMPORAL_NAMESPACE: orders
+    ports:
+      - "8080:8080"
+
+  order-worker:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.java
+      args:
+        MODULE: order-worker
+    container_name: order-worker
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_TARGET: temporal:7233
+      TEMPORAL_NAMESPACE: orders
+    ports:
+      - "8081:8081"
+
+  payment-service:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.java
+      args:
+        MODULE: payment-service
+    container_name: payment-service
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_TARGET: temporal:7233
+      TEMPORAL_PAYMENTS_NAMESPACE: payments
+    ports:
+      - "8082:8082"
+
+  # -------------------------------------------------------------------------
+  # The web UI
+  # -------------------------------------------------------------------------
+  web-ui:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.web
+    container_name: web-ui
+    depends_on:
+      - order-api
+    ports:
+      - "8090:80"

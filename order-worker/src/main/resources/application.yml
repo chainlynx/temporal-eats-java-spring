@@ -1,0 +1,54 @@
+spring:
+  application:
+    name: order-worker
+  main:
+    web-application-type: none
+
+  temporal:
+    connection:
+      target: ${TEMPORAL_TARGET:localhost:7233}
+      # NOTE: no mtls block here — dev server is plaintext.
+      # mTLS is activated by the `cloud` profile below.
+    namespace: ${TEMPORAL_NAMESPACE:orders}
+    workers-auto-discovery:
+      packages:
+        - io.temporaleats.worker
+    workers:
+      - task-queue: order-tq
+        name: order-worker
+      - task-queue: kitchen-tq
+        name: kitchen-worker
+      - task-queue: delivery-tq
+        name: delivery-worker
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+server:
+  port: 8081
+
+logging:
+  level:
+    io.temporal: INFO
+    io.temporaleats: INFO
+
+# ---------------------------------------------------------------------------
+# Cloud profile — activate with SPRING_PROFILES_ACTIVE=cloud when running
+# against Temporal Cloud. The env vars must be set to real cert file paths.
+# ---------------------------------------------------------------------------
+---
+spring:
+  config:
+    activate:
+      on-profile: cloud
+  temporal:
+    connection:
+      mtls:
+        key-file:  ${TEMPORAL_MTLS_KEY}
+        cert-file: ${TEMPORAL_MTLS_CERT}
